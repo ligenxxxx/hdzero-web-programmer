@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>HDZero web programmer - UI end to end test</title>
+    <style>
+      body { background:#14161a; color:#e7eaf0; font:13px/1.5 ui-monospace, Menlo, monospace; padding:20px; }
+      pre { white-space: pre-wrap; }
+      iframe { width: 1120px; height: 760px; border: 1px solid #2e343f; border-radius: 10px; background: #0d0f12; }
+      .ok { color:#6ee7b0; } .bad { color:#ff8a84; }
+    </style>
+  </head>
+  <body>
+    <pre id="results">running…</pre>
+    <iframe id="app"></iframe>
+    <script type="module">
+      const lines = [];
+      let failures = 0;
+
+      const out = (text, cls = '') => lines.push(cls ? `<span class="${cls}">${text}</span>` : text);
+      const results = document.getElementById('results');
+      const flush = () => {
+        results.innerHTML = lines.join('\n');
+      };
+
+      function check(name, condition, detail = '') {
+        if (condition) {
+          out(`PASS  ${name}`, 'ok');
+        } else {
+          failures++;
+          out(`FAIL  ${name} ${detail}`, 'bad');
+        }
+        flush();
+      }
+
+      async function waitFor(description, fn, timeout = 20000) {
+        const start = performance.now();
+        for (;;) {
+          let value;
+          try {
+            value = await fn();
+          } catch (err) {
+            value = false;
+          }
+          if (value) return value;
+          if (performance.now() - start > timeout) throw new Error(`timeout waiting for ${description}`);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+
+      function pattern(length, seed) {
+        const bytes = new Uint8Array(length);
+        for (let i = 0; i < length; i++) bytes[i] = (i * 7 + seed) & 0xff;
+        return bytes;
+      }
+
+      function monitorImage(blobs) {
+        const image = new Uint8Array(14 + blobs.reduce((sum, blob) => sum + blob.length, 0));
+        const view = new DataView(image.buffer);
+        view.setUint32(2, blobs[0].length, true);
+        view.setUint32(6, blobs[1].length, true);
+        view.setUint32(10, blobs[2].length, true);
+        let offset = 14;
+        for (const blob of blobs) {
+          image.set(blob, offset);
+          offset += blob.length;
+        }
+        return image;
+      }
+
+      function eventImage(payload5680, payloadFpga) {
+        const header = new TextEncoder().encode(String(payload5680.length + 2560).padEnd(8, ' '));
+        const image = new Uint8Array(8 + payload5680.length + payloadFpga.length);
+        image.set(header, 0);
+        image.set(payload5680, 8);
+        image.set(payloadFpga, 8 + payload5680.length);
+        return image;
+      }
+
+      const frame = document.getElementById('app');
+      const win = () => frame.contentWindow;
+      const doc = () => frame.contentDocument;
+
+      // ?app=... allows running the same test against the single file build.
+      const appUrl = new URLSearchParams(location.search).get('app') || '../web/index.html';
+      frame.src = `${appUrl}${appUrl.includes('?') ? '&' : '?'}transport=mock`;
+
+      async function setLocalFile(bytes, name) {
+        const input = doc().getElementById('fileInput');
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([bytes], name, { type: 'application/octet-stream' }));
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        await waitFor('local file registered', () => {
+          const current = win().__hdzero.state.localFile;
+          return !!current && current.name === name && current.bytes.length === bytes.length;
+        });
+      }
+
+      async function click(element) {
+        element.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      }
+
+      const status = () => doc().getElementById('statusText').textContent;
+      const flashLabel = () => doc().getElementById('flashBtn').textContent;
+      const flashDisabled = () => doc().getElementById('flashBtn').disabled;
+
+      async function run() {
+        out('waiting for the app …');
+        flush();
+        const hz = await waitFor('app bootstrap', () => win().__hdzero);
+        await waitFor('mock connection', () => hz.state.link && hz.state.link.kind === 'mock');
+        check('auto connects to the simulated programmer', hz.state.link.kind === 'mock');
+        await waitFor('vtx cards', () => doc().querySelectorAll('.vtx-card').length >= 5, 20000);
+        check('VTX cards rendered', doc().querySelectorAll('.vtx-card').length >= 5, `${doc().querySelectorAll('.vtx-card').length} cards`);
+
+        // ------------------------------------------------------------- VTX flow
+        const vtxFirmware = pattern(4096, 11);
+        await setLocalFile(vtxFirmware, 'vtx.bin');
+        check('flash button enabled after selecting a local file', !flashDisabled(), `disabled=${flashDisabled()}`);
+
+        doc().querySelector('.vtx-card').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await waitFor('target selected', () => hz.state.selectedTarget);
+        check('target selection reported', !!hz.state.selectedTarget, String(hz.state.selectedTarget));
+
+        await click(doc().getElementById('flashBtn'));
+        await waitFor('vtx flash start', () => hz.state.running);
+        check('runs are locked while flashing', doc().querySelector('.tab').disabled === true);
+        check('button turns into Cancel', flashLabel() === 'Cancel', flashLabel());
+
+        await waitFor('vtx write finished', () => status().includes('Firmware updated') || status().includes('verification failed'), 60000);
+        check('VTX firmware write reports success', status().includes('Firmware updated'), status());
+        check('VTX CRC verification reported', doc().getElementById('logText').textContent.includes('CRC ok'));
+
+        const vtxFlash = hz.state.link.chip('vtx').data;
+        let contentOk = true;
+        for (let i = 0; i < vtxFirmware.length; i++) {
+          if (vtxFlash[i] !== vtxFirmware[i]) {
+            contentOk = false;
+            break;
+          }
+        }
+        check('VTX flash contains the firmware', contentOk);
+        const targetId = hz.state.catalog.vtx.find((entry) => entry.name === hz.state.selectedTarget).id;
+        check('VTX target id written at 0x10000', vtxFlash[0x10000] === targetId, `${vtxFlash[0x10000].toString(16)} vs ${targetId.toString(16)}`);
+
+        // cancel the "waiting for the next VTX" phase
+        await click(doc().getElementById('flashBtn'));
+        await waitFor('vtx run cancelled', () => !hz.state.running, 20000);
+        check('cancel returns to idle', status().toLowerCase().includes('cancel'), status());
+        check('tabs unlocked after cancel', doc().querySelector('.tab').disabled === false);
+
+        // --------------------------------------------------------- Monitor flow
+        // Spy on I2C writes before the monitor session starts: connecting must never
+        // rewrite the monitor's settings (that used to zero the brightness).
+        const monitorWrites = [];
+        const linkForSpy = hz.state.link;
+        const originalWrite = linkForSpy.i2cWrite.bind(linkForSpy);
+        linkForSpy.i2cWrite = async (dev, reg, value) => {
+          monitorWrites.push({ reg, value });
+          return originalWrite(dev, reg, value);
+        };
+
+        doc().querySelector('[data-tab="monitor"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await waitFor('monitor tab', () => hz.state.tab === 'monitor');
+        await waitFor('monitor detected', () => hz.state.monitor.alive, 20000);
+        check('monitor detected on the monitor tab', hz.state.monitor.alive);
+
+        const settingWrites = monitorWrites.filter((w) => w.reg >= 0x14 && w.reg <= 0x1a);
+        check(
+          'connecting does not rewrite monitor settings',
+          settingWrites.length === 0,
+          JSON.stringify(settingWrites),
+        );
+        const sliders = [...doc().querySelectorAll('#monitorSliders input[type=range]')];
+        check('monitor sliders enabled', sliders.length === 6 && sliders.every((slider) => !slider.disabled));
+        check('monitor settings read from I2C', Number(sliders[0].value) === 136, sliders[0].value);
+
+        // moving a slider writes the I2C register
+        sliders[0].value = '200';
+        sliders[0].dispatchEvent(new Event('input', { bubbles: true }));
+        await waitFor('brightness written', () => hz.state.link.chip('vtx') && hz.state.link.monitorRegisters[0x22] === 200, 10000);
+        check('slider writes the monitor register', hz.state.link.monitorRegisters[0x22] === 200, String(hz.state.link.monitorRegisters[0x22]));
+
+        // OSD checkbox writes register 0x1A / reads 0x28
+        const osd = doc().getElementById('osdToggle');
+        osd.checked = false;
+        osd.dispatchEvent(new Event('change', { bubbles: true }));
+        await waitFor('osd disabled', () => hz.state.link.monitorRegisters[0x28] === 0, 10000);
+        check('OSD checkbox disables the OSD', hz.state.link.monitorRegisters[0x28] === 0);
+        osd.checked = true;
+        osd.dispatchEvent(new Event('change', { bubbles: true }));
+        await waitFor('osd enabled', () => hz.state.link.monitorRegisters[0x28] === 1, 10000);
+
+        // Reset button writes the official defaults
+        const resetButton = doc().getElementById('resetSettings');
+        check('reset button present', !!resetButton);
+        await click(resetButton);
+        await waitFor(
+          'reset applied',
+          () =>
+            hz.state.link.monitorRegisters[0x22] === 136 &&
+            hz.state.link.monitorRegisters[0x23] === 86 &&
+            hz.state.link.monitorRegisters[0x24] === 143 &&
+            hz.state.link.monitorRegisters[0x25] === 80 &&
+            hz.state.link.monitorRegisters[0x26] === 1 &&
+            hz.state.link.monitorRegisters[0x27] === 28 &&
+            hz.state.link.monitorRegisters[0x28] === 1,
+          15000,
+        );
+        const regs = hz.state.link.monitorRegisters;
+        check(
+          'reset button applies all defaults',
+          regs[0x22] === 136 && regs[0x25] === 80 && regs[0x28] === 1,
+          `b=${regs[0x22]} l=${regs[0x25]} osd=${regs[0x28]}`,
+        );
+
+        const blobs = [pattern(512, 1), pattern(1024, 2), pattern(256, 3)];
+        await setLocalFile(monitorImage(blobs), 'monitor.bin');
+        await waitFor('monitor flash button enabled', () => !flashDisabled(), 10000);
+        await click(doc().getElementById('flashBtn'));
+        await waitFor('monitor write finished', () => status().includes('Firmware updated') || status().includes('failed'), 60000);
+        check('monitor firmware write reports success', status().includes('Firmware updated'), status());
+        check('monitor 5680 image written', hz.state.link.chip('monitor5680').data[100] === blobs[0][100]);
+        check('monitor fpga image written', hz.state.link.chip('monitorFpga').data[100] === blobs[1][100]);
+        check('monitor 8339 image written', hz.state.link.chip('monitor8339').data[100] === blobs[2][100]);
+
+        // ------------------------------------------------------- Event VRX flow
+        doc().querySelector('[data-tab="eventvrx"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await waitFor('event vrx tab', () => hz.state.tab === 'eventvrx');
+        // the mock needs the event profile, the app switches it on tab change
+        await waitFor('mock event profile', () => hz.state.link.profile === 'event');
+
+        const payload5680 = pattern(600, 5);
+        const payloadFpga = pattern(900, 9);
+        await setLocalFile(eventImage(payload5680, payloadFpga), 'event.bin');
+        await waitFor('event flash button enabled', () => !flashDisabled(), 10000);
+        await click(doc().getElementById('flashBtn'));
+        await waitFor('event write finished', () => status().includes('Firmware updated') || status().includes('failed'), 180000);
+        check('event vrx write reports success', status().includes('Firmware updated'), status());
+        check('event 5680 image written', hz.state.link.chip('ev5680').data[200] === payload5680[200]);
+        check('event fpga image written', hz.state.link.chip('evFpga').data[200] === payloadFpga[200]);
+
+        // ----------------------------------------------------------- Radio tab
+        doc().querySelector('[data-tab="radio"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await waitFor('radio tab', () => hz.state.tab === 'radio', 10000);
+        check('radio tab renders the radio status line', !!doc().getElementById('radioStatus'));
+        check('radio tab has the check button', !!doc().getElementById('checkRadioBtn'));
+        check('no manual port pickers are shown', !doc().getElementById('pickRadioPort') && !doc().getElementById('pickElrsPort'));
+        check('flash button switches to Radio', flashLabel() === 'Flash Radio', flashLabel());
+
+        out('');
+        out(`${failures === 0 ? 'ALL E2E TESTS PASSED' : 'E2E TESTS FAILED'} (${failures} failures)`);
+        document.title = failures === 0 ? 'ALL E2E TESTS PASSED' : 'E2E TESTS FAILED';
+        flush();
+      }
+
+      function diagnostics() {
+        try {
+          const statusText = doc().getElementById('statusText').textContent;
+          const log = doc().getElementById('logText').textContent.split('\n').slice(-12).join('\n');
+          return `\n        status: ${statusText}\n        log:\n${log}`;
+        } catch (err) {
+          return `\n        (no diagnostics: ${err.message})`;
+        }
+      }
+
+      run().catch((err) => {
+        out(`HARNESS ERROR: ${err && err.message ? err.message : err}${diagnostics()}`, 'bad');
+        out('E2E TESTS FAILED', 'bad');
+        document.title = 'E2E TESTS FAILED';
+        flush();
+      });
+    </script>
+  </body>
+</html>

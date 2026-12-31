@@ -1,0 +1,15 @@
+# macOS / editors
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# test / tooling output
+*.log

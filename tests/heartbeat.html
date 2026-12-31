@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>HDZero - heartbeat rate</title>
+    <style>body{background:#fafafa;color:#111;font:13px/1.5 ui-monospace,Menlo,monospace;padding:16px} pre{white-space:pre-wrap} iframe{width:1000px;height:520px;border:1px solid #e7e7e4;border-radius:8px}</style>
+  </head>
+  <body>
+    <pre id="results">running…</pre>
+    <iframe id="app" src="../web/index.html?transport=mock&tab=monitor"></iframe>
+    <script type="module">
+      // Measures the real USB heartbeat cadence (10 Hz expected). Runs with real timers,
+      // so it is launched by tests/heartbeat_test.py without virtual time.
+      const params = new URLSearchParams(location.search);
+      const reportUrl = params.get('report');
+      const SAMPLE_MS = 3000;
+      const out = (t) => {
+        document.getElementById('results').textContent += '\n' + t;
+      };
+
+      const frame = document.getElementById('app');
+      const win = () => frame.contentWindow;
+
+      async function waitFor(label, fn, timeout = 20000) {
+        const start = performance.now();
+        for (;;) {
+          let v = false;
+          try { v = await fn(); } catch { v = false; }
+          if (v) return v;
+          if (performance.now() - start > timeout) throw new Error('timeout waiting for ' + label);
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
+
+      function send(payload) {
+        if (!reportUrl) return;
+        try { fetch(reportUrl, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(payload) }); } catch {}
+      }
+
+      try {
+        const hz = await waitFor('app', () => win().__hdzero);
+        await waitFor('monitor alive', () => hz.state.monitor.alive, 20000);
+
+        const link = hz.state.link;
+        const original = link.i2cWrite.bind(link);
+        const stamps = [];
+        link.i2cWrite = async (dev, reg, value) => {
+          if (reg === 0x13) stamps.push(performance.now());
+          return original(dev, reg, value);
+        };
+
+        await new Promise((r) => setTimeout(r, 300));
+        const t0 = performance.now();
+        stamps.length = 0;
+        await new Promise((r) => setTimeout(r, SAMPLE_MS));
+        const t1 = performance.now();
+
+        const intervals = [];
+        for (let i = 1; i < stamps.length; i++) intervals.push(stamps[i] - stamps[i - 1]);
+        const span = stamps.length > 1 ? stamps[stamps.length - 1] - stamps[0] : 0;
+        const rate = span > 0 ? (stamps.length - 1) / (span / 1000) : 0;
+        const mean = intervals.reduce((a, b) => a + b, 0) / (intervals.length || 1);
+        const min = Math.min(...intervals);
+        const max = Math.max(...intervals);
+
+        out(`ticks in ${Math.round(t1 - t0)} ms: ${stamps.length}`);
+        out(`interval mean ${mean.toFixed(1)} ms  min ${min.toFixed(1)}  max ${max.toFixed(1)}`);
+        out(`measured rate: ${rate.toFixed(2)} Hz`);
+        const ok = rate >= 9.5 && rate <= 10.5;
+        out(ok ? 'HEARTBEAT PASSED' : 'HEARTBEAT FAILED');
+        send({ ok, text: document.getElementById('results').textContent, rate, mean, min, max, ticks: stamps.length });
+      } catch (err) {
+        out('HARNESS ERROR: ' + err.message);
+        out('HEARTBEAT FAILED');
+        send({ ok: false, text: document.getElementById('results').textContent });
+      }
+    </script>
+  </body>
+</html>

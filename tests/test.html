@@ -1,0 +1,747 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>HDZero web programmer - tests</title>
+    <style>
+      body { background:#14161a; color:#e7eaf0; font:13px/1.5 ui-monospace, Menlo, monospace; padding:24px; }
+      pre { white-space: pre-wrap; }
+      .ok { color:#6ee7b0; } .bad { color:#ff8a84; } .head { color:#ffb066; }
+    </style>
+  </head>
+  <body>
+    <pre id="results">running...</pre>
+    <script type="module">
+      import { Ch341Error, reverseByte } from '../web/src/transport/ch341-link.js';
+      import { WebUsbCh341Link } from '../web/src/transport/webusb.js';
+      import { MockCh341Link } from '../web/src/transport/mock.js';
+      import { Ch341Programmer } from '../web/src/programmer.js';
+      import {
+        Cancelled,
+        connectVtx,
+        createCancelToken,
+        flashEventVrxOnce,
+        flashVtxOnce,
+        parseEventVrxFirmware,
+        parseMonitorFirmware,
+        writeFlashImage,
+      } from '../web/src/flows.js';
+      import { extractFirmwareFromZip, unzip } from '../web/src/zip.js';
+      import { FakeCh341UsbDevice } from './fake-usb-device.js';
+      import { detectMonitor } from '../web/src/monitor-probe.js';
+      import { flashRadio, parseRadioFirmware, xmodemSend } from '../web/src/radio.js';
+      import { FakeRadioBus, installFakeSerial } from './fake-serial.js';
+      import { assetBaseName, loadCatalog, parseVtxIds } from '../web/src/catalog.js';
+
+      const lines = [];
+      let failures = 0;
+      let passes = 0;
+
+      function log(text, cls = '') {
+        lines.push(cls ? `<span class="${cls}">${text}</span>` : text);
+      }
+
+      async function test(name, fn) {
+        try {
+          await fn();
+          passes++;
+          log(`PASS  ${name}`, 'ok');
+        } catch (err) {
+          failures++;
+          log(`FAIL  ${name}\n        ${err && err.stack ? err.stack.split('\n').slice(0, 3).join('\n        ') : err}`, 'bad');
+        }
+      }
+
+      function assert(condition, message) {
+        if (!condition) throw new Error(message || 'assertion failed');
+      }
+
+      function assertEqual(actual, expected, message) {
+        const a = typeof actual === 'string' ? actual : JSON.stringify(actual);
+        const b = typeof expected === 'string' ? expected : JSON.stringify(expected);
+        if (a !== b) throw new Error(`${message || 'value mismatch'}\n        actual:   ${a}\n        expected: ${b}`);
+      }
+
+      function assertBytes(actual, expected, message) {
+        assertEqual([...actual], [...expected], message);
+      }
+
+      /**
+       * Every OUT command in an I2C stream frame declares how many bytes follow it
+       * (a count field of 0 means one byte). A mismatch makes the CH341 execute a data
+       * byte as a command - the bug that made monitor writes do nothing.
+       */
+      function assertI2cFrame(frame, label) {
+        let index = 1;
+        while (index < frame.length) {
+          const command = frame[index++];
+          if (command === 0x00) break;
+          if (command === 0x74 || command === 0x75 || (command & 0xf0) === 0x60) continue;
+          if ((command & 0xc0) === 0x80) {
+            const count = (command & 0x3f) || 1;
+            assert(index + count <= frame.length, `${label}: OUT at offset ${index - 1} overruns the frame`);
+            index += count;
+            continue;
+          }
+          if ((command & 0xc0) === 0xc0) continue;
+          throw new Error(`${label}: unexpected I2C command 0x${command.toString(16)}`);
+        }
+        assertEqual(index, frame.length, `${label}: frame fully consumed`);
+      }
+
+      async function expectReject(fn, type, message) {
+        try {
+          await fn();
+        } catch (err) {
+          assert(err instanceof type, `${message}: wrong error ${err && err.name}: ${err && err.message}`);
+          return err;
+        }
+        throw new Error(`${message}: expected a rejection`);
+      }
+
+      // ---------------------------------------------------------------- zip helpers
+
+      async function deflateRaw(data) {
+        const stream = new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+        return new Uint8Array(await new Response(stream).arrayBuffer());
+      }
+
+      function buildZip(entries) {
+        const encoder = new TextEncoder();
+        const locals = [];
+        const centrals = [];
+        let offset = 0;
+        for (const entry of entries) {
+          const nameBytes = encoder.encode(entry.name);
+          const payload = entry.method === 8 ? entry.compressed : entry.data;
+          const local = new Uint8Array(30 + nameBytes.length);
+          const lv = new DataView(local.buffer);
+          lv.setUint32(0, 0x04034b50, true);
+          lv.setUint16(4, 20, true);
+          lv.setUint16(8, entry.method, true);
+          lv.setUint32(18, payload.length, true);
+          lv.setUint32(22, entry.data.length, true);
+          lv.setUint16(26, nameBytes.length, true);
+          local.set(nameBytes, 30);
+          locals.push(local, payload);
+
+          const central = new Uint8Array(46 + nameBytes.length);
+          const cv = new DataView(central.buffer);
+          cv.setUint32(0, 0x02014b50, true);
+          cv.setUint16(4, 20, true);
+          cv.setUint16(6, 20, true);
+          cv.setUint16(10, entry.method, true);
+          cv.setUint32(20, payload.length, true);
+          cv.setUint32(24, entry.data.length, true);
+          cv.setUint16(28, nameBytes.length, true);
+          cv.setUint32(42, offset, true);
+          central.set(nameBytes, 46);
+          centrals.push(central);
+
+          offset += local.length + payload.length;
+        }
+        const centralOffset = offset;
+        const centralSize = centrals.reduce((sum, part) => sum + part.length, 0);
+        const eocd = new Uint8Array(22);
+        const ev = new DataView(eocd.buffer);
+        ev.setUint32(0, 0x06054b50, true);
+        ev.setUint16(8, entries.length, true);
+        ev.setUint16(10, entries.length, true);
+        ev.setUint32(12, centralSize, true);
+        ev.setUint32(16, centralOffset, true);
+        const parts = [...locals, ...centrals, eocd];
+        const total = parts.reduce((sum, part) => sum + part.length, 0);
+        const out = new Uint8Array(total);
+        let cursor = 0;
+        for (const part of parts) {
+          out.set(part, cursor);
+          cursor += part.length;
+        }
+        return out;
+      }
+
+      function pattern(length, seed = 0) {
+        const out = new Uint8Array(length);
+        for (let i = 0; i < length; i++) out[i] = (i * 7 + seed) & 0xff;
+        return out;
+      }
+
+      function buildMonitorImage(blobs) {
+        const out = new Uint8Array(14 + blobs.reduce((sum, blob) => sum + blob.length, 0));
+        const view = new DataView(out.buffer);
+        view.setUint16(0, 0x1234, true);
+        view.setUint32(2, blobs[0].length, true);
+        view.setUint32(6, blobs[1].length, true);
+        view.setUint32(10, blobs[2].length, true);
+        let offset = 14;
+        for (const blob of blobs) {
+          out.set(blob, offset);
+          offset += blob.length;
+        }
+        return out;
+      }
+
+      function buildEventVrxImage(payload5680, payloadFpga) {
+        const header = new TextEncoder().encode(String(payload5680.length + 2560).padEnd(8, ' '));
+        const out = new Uint8Array(8 + payload5680.length + payloadFpga.length);
+        out.set(header, 0);
+        out.set(payload5680, 8);
+        out.set(payloadFpga, 8 + payload5680.length);
+        return out;
+      }
+
+      // ---------------------------------------------------------------- fake USB device
+
+      class FakeUsbDevice {
+        constructor() {
+          this.opened = false;
+          this.vendorId = 0x1a86;
+          this.productId = 0x5512;
+          this.productName = 'Fake CH341';
+          this.writes = [];
+          this.responses = [];
+          this.configuration = {
+            interfaces: [
+              {
+                interfaceNumber: 0,
+                alternates: [
+                  {
+                    alternateSetting: 0,
+                    interfaceClass: 0xff,
+                    endpoints: [
+                      { direction: 'out', type: 'bulk', endpointNumber: 2, packetSize: 32 },
+                      { direction: 'in', type: 'bulk', endpointNumber: 0x82, packetSize: 32 },
+                    ],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        async open() { this.opened = true; }
+        async close() { this.opened = false; }
+        async selectConfiguration() {}
+        async claimInterface() {}
+        async selectAlternateInterface() {}
+        async clearHalt() {}
+        async transferOut(endpoint, data) {
+          this.writes.push([...data]);
+          return { status: 'ok', bytesWritten: data.length };
+        }
+        async transferIn(endpoint, length) {
+          const next = this.responses.length ? this.responses.shift() : new Uint8Array(length).fill(0xff);
+          return { status: 'ok', data: new DataView(next.buffer, next.byteOffset, next.byteLength) };
+        }
+      }
+
+      // ---------------------------------------------------------------- tests
+
+      async function run() {
+        log('== CH341 packet level (WebUSB) ==', 'head');
+
+        const device = new FakeUsbDevice();
+        const usb = new WebUsbCh341Link(device);
+        await usb.open();
+        device.writes.length = 0;
+
+        await test('setOutput matches CH341DLL byte layout', async () => {
+          await usb.setOutput(0x03, 0x0000ff00, 0x00004300);
+          assertBytes(device.writes.pop(), [0xa1, 0x6a, 0x03, 0x43, 0xff, 0x00, 0x00, 0x00, 0, 0, 0]);
+          await usb.setOutput(0x03, 0xffffffff, 0xffff80ff);
+          assertBytes(device.writes.pop(), [0xa1, 0x6a, 0x03, 0x80, 0xff, 0xff, 0xff, 0x0f, 0, 0, 0]);
+        });
+
+        await test('setStream encodes CH341SetStream', async () => {
+          await usb.setStream(0x80);
+          assertBytes(device.writes.pop(), [0xaa, 0x60, 0x00]);
+          await usb.setStream(0x81);
+          assertBytes(device.writes.pop(), [0xaa, 0x61, 0x00]);
+        });
+
+        await test('spiTransfer asserts CS, reverses bits and reads back', async () => {
+          device.responses.push(new Uint8Array([0x00, 0x12]));
+          const result = await usb.spiTransfer(new Uint8Array([0x9f, 0xc0]));
+          assertBytes(device.writes[0], [0xab, 0xb6, 0x7f, 0x20], 'CS assert packet');
+          assertBytes(device.writes[1], [0xa8, reverseByte(0x9f), reverseByte(0xc0)], 'SPI packet');
+          assertBytes(device.writes[2], [0xab, 0xb7, 0x20], 'CS release packet');
+          assertBytes(result, [reverseByte(0x00), reverseByte(0x12)], 'reversed read data');
+        });
+
+        await test('spiTransfer splits payload into 31 byte packets', async () => {
+          const payload = pattern(70, 3);
+          const chunks = [];
+          for (let i = 0; i < payload.length; i += 31) chunks.push(payload.subarray(i, i + 31));
+          // The device clocks the (bit reversed) bytes back; the link reverses them again.
+          for (const chunk of chunks) device.responses.push(Uint8Array.from([...chunk].map(reverseByte)));
+          device.writes.length = 0;
+          const result = await usb.spiTransfer(payload);
+          assertEqual(result.length, payload.length, 'result length');
+          assertEqual(device.writes.length, 1 + chunks.length + 1, 'packet count');
+          assertBytes(result, payload, 'round trip');
+        });
+
+        await test('i2cRead frame', async () => {
+          // The monitor FPGA answers with one byte of data and no status byte.
+          device.responses.push(new Uint8Array([0x80]));
+          device.writes.length = 0;
+          const value = await usb.i2cRead(0x65, 0x22);
+          assertBytes(
+            device.writes[0],
+            [0xaa, 0x74, 0x82, 0xca, 0x22, 0x74, 0x81, 0xcb, 0xc0, 0x75, 0x00],
+            'read frame',
+          );
+          assertI2cFrame(device.writes[0], 'read frame');
+          assertEqual(value, 0x80, 'read value');
+        });
+
+        await test('i2cRead recognises an absent device (0xFF)', async () => {
+          device.responses.push(new Uint8Array([0xff]));
+          assertEqual(await usb.i2cRead(0x65, 0x22), 0xff);
+        });
+
+        await test('i2cWrite frame declares all three bytes', async () => {
+          device.writes.length = 0;
+          await usb.i2cWrite(0x65, 0x14, 0x20);
+          // device address + register + value, so OUT|3 (0x83), not OUT|2.
+          assertBytes(device.writes[0], [0xaa, 0x74, 0x83, 0xca, 0x14, 0x20, 0x75, 0x00], 'write frame');
+          assertI2cFrame(device.writes[0], 'write frame');
+        });
+
+        log('');
+        log('== ZIP ==', 'head');
+
+        await test('stored zip extracts HDZERO_TX.bin', async () => {
+          const firmware = pattern(300, 5);
+          const zip = buildZip([{ name: 'HDZERO_TX.bin', method: 0, data: firmware }]);
+          const extracted = await extractFirmwareFromZip(zip);
+          assertEqual(extracted.name, 'HDZERO_TX.bin');
+          assertBytes(extracted.bytes, firmware);
+        });
+
+        await test('deflated zip extracts HDZERO_TX.bin', async () => {
+          const firmware = pattern(4096, 9);
+          const compressed = await deflateRaw(firmware);
+          const zip = buildZip([
+            { name: 'readme.txt', method: 0, data: new TextEncoder().encode('hello') },
+            { name: 'HDZERO_TX.bin', method: 8, data: firmware, compressed },
+          ]);
+          const manifest = await unzip(zip);
+          assertEqual([...manifest.keys()].sort(), ['HDZERO_TX.bin', 'readme.txt']);
+          const extracted = await extractFirmwareFromZip(zip);
+          assertBytes(extracted.bytes, firmware);
+        });
+
+        log('');
+        log('== catalogue parsing ==', 'head');
+
+        await test('parseVtxIds reads the common.h table', async () => {
+          const commonH = `#pragma once
+/* define VTX ID start */
+#if defined HDZERO_WHOOP
+#define VTX_ID 0x54
+#elif defined HDZERO_FREESTYLE_V2
+#define VTX_ID 0x5b
+#elif defined HDZERO_AIO15
+#define VTX_ID 0x5e
+#else
+#define VTX_ID 0x00
+#endif
+/* define VTX ID end */
+`;
+          const targets = parseVtxIds(commonH);
+          assertEqual(targets.map((t) => t.name), ['hdzero_whoop', 'hdzero_freestyle_v2', 'hdzero_aio15']);
+          assertEqual(targets.map((t) => t.id), [0x54, 0x5b, 0x5e]);
+        });
+
+        await test('assetBaseName normalises asset urls', async () => {
+          assertEqual(assetBaseName('https://x/y/Hdzero_Freestyle.zip'), 'hdzero_freestyle');
+          assertEqual(assetBaseName('https://x/y/hdzero_aio5.zip'), 'hdzero_aio5');
+        });
+
+        await test('loadCatalog merges releases with the id table', async () => {
+          const originalFetch = globalThis.fetch;
+          const commonH = `/* define VTX ID start */
+#if defined HDZERO_WHOOP
+#define VTX_ID 0x54
+#elif defined HDZERO_FREESTYLE_V1
+#define VTX_ID 0x58
+#else
+#define VTX_ID 0x00
+#endif
+/* define VTX ID end */
+`;
+          const releases = [
+            {
+              tag_name: 'v9.9',
+              assets: [
+                { browser_download_url: 'https://example/hdzero_whoop.zip' },
+                { browser_download_url: 'https://example/hdzero_freestyle.zip' },
+                { browser_download_url: 'https://example/something_else.zip' },
+              ],
+            },
+            { tag_name: 'v9.8', assets: [{ browser_download_url: 'https://example/hdzero_whoop.zip' }] },
+          ];
+          const versions = [{ tag_name: 'm1', assets: [{ browser_download_url: 'https://example/m1.bin' }] }];
+          try {
+            globalThis.fetch = async (url) => {
+              const target = String(url);
+              if (target.includes('common.h')) return new Response(commonH, { status: 200 });
+              if (target.includes('hdzero-vtx/releases')) return new Response(JSON.stringify(releases), { status: 200 });
+              if (target.includes('event-vrx')) return new Response(JSON.stringify(versions), { status: 200 });
+              if (target.includes('/hv/')) return new Response(JSON.stringify([]), { status: 200 });
+              return new Response('nope', { status: 404 });
+            };
+            const catalog = await loadCatalog();
+            const whoop = catalog.vtx.find((entry) => entry.name === 'hdzero_whoop');
+            const freestyle = catalog.vtx.find((entry) => entry.name === 'hdzero_freestyle_v1');
+            assertEqual(whoop.versions.map((v) => v.tag), ['v9.9', 'v9.8']);
+            assertEqual(freestyle.versions.length, 1, 'freestyle asset renamed to _v1');
+            assertEqual(catalog.monitor.length, 0);
+            assertEqual(catalog.eventVrx[0].tag, 'm1');
+            assert(catalog.warnings.some((w) => w.includes('something_else')), 'unknown asset reported');
+          } finally {
+            globalThis.fetch = originalFetch;
+          }
+        });
+
+        log('');
+        log('== flashing flows on the simulated programmer ==', 'head');
+
+        await test('connectVtx requires three matching ids', async () => {
+          const link = new MockCh341Link('vtx');
+          await link.open();
+          const programmer = new Ch341Programmer(link);
+          assert(await connectVtx(programmer), 'vtx should connect');
+
+          const monitorLink = new MockCh341Link('monitor');
+          await monitorLink.open();
+          const monitor = new Ch341Programmer(monitorLink);
+          assert(!(await connectVtx(monitor)), 'monitor profile must not look like a VTX');
+        });
+
+        await test('connectVtx accepts flash chips outside the old whitelist', async () => {
+          const link = new MockCh341Link('vtx');
+          await link.open();
+          // PUYA P25D80H, used by newer VTXs (was rejected by the Python whitelist)
+          link.chip('vtx').jedecId = 0x856014;
+          const programmer = new Ch341Programmer(link);
+          assert(await connectVtx(programmer), 'unknown but real JEDEC id must connect');
+
+          link.chip('vtx').jedecId = 0x000000;
+          assert(!(await connectVtx(programmer)), 'no chip on the bus must not connect');
+        });
+
+        await test('flashVtxOnce writes firmware, target id and verifies', async () => {
+          const link = new MockCh341Link('vtx');
+          await link.open();
+          const programmer = new Ch341Programmer(link);
+          const firmware = pattern(4096, 11);
+          const result = await flashVtxOnce(programmer, {
+            firmware,
+            targetId: 0x58,
+            signal: createCancelToken(),
+          });
+          assert(result.ok, 'crc verification');
+          const flash = link.chip('vtx').data;
+          assertBytes(flash.subarray(0, firmware.length), firmware, 'firmware content');
+          assertEqual(flash[0x10000], 0x58, 'target id at 0x10000');
+          // pages beyond the firmware are padded with 0xFF
+          assertEqual(flash[firmware.length], 0xff, 'padding');
+        });
+
+        await test('flashVtxOnce is cancellable', async () => {
+          const link = new MockCh341Link('vtx');
+          await link.open();
+          const programmer = new Ch341Programmer(link);
+          const token = createCancelToken();
+          await expectReject(
+            () =>
+              flashVtxOnce(programmer, {
+                firmware: pattern(2048, 2),
+                targetId: 0x54,
+                signal: token,
+                onProgress: () => token.cancel(),
+              }),
+            Cancelled,
+            'cancel mid flash',
+          );
+        });
+
+        await test('monitor firmware container is parsed and written', async () => {
+          const link = new MockCh341Link('monitor');
+          await link.open();
+          const programmer = new Ch341Programmer(link);
+          const blobs = [pattern(512, 1), pattern(1024, 2), pattern(256, 3)];
+          const images = parseMonitorFirmware(buildMonitorImage(blobs));
+          assertEqual(images.map((image) => image.name), ['5680', 'FPGA', '8339']);
+          for (const image of images) {
+            await programmer.selectFlash(image.chip);
+            await writeFlashImage(programmer, image.bytes, { signal: createCancelToken() });
+          }
+          assertBytes(link.chip('monitor5680').data.subarray(0, 512), blobs[0], '5680 image');
+          assertBytes(link.chip('monitorFpga').data.subarray(0, 1024), blobs[1], 'fpga image');
+          assertBytes(link.chip('monitor8339').data.subarray(0, 256), blobs[2], '8339 image');
+        });
+
+        await test('monitor OSD flag reads and writes register 0x1A/0x28', async () => {
+          const link = new MockCh341Link('monitor');
+          await link.open();
+          const programmer = new Ch341Programmer(link);
+          assertEqual((await programmer.readMonitorSettings()).osd, 1, 'osd defaults to on');
+          await programmer.writeMonitorRegister(0x1a, 0);
+          assertEqual((await programmer.readMonitorSettings()).osd, 0, 'osd off');
+          await programmer.writeMonitorRegister(0x1a, 1);
+          assertEqual((await programmer.readMonitorSettings()).osd, 1, 'osd on');
+        });
+
+        await test('monitor settings round trip over I2C', async () => {
+          const link = new MockCh341Link('monitor');
+          await link.open();
+          const programmer = new Ch341Programmer(link);
+          await programmer.writeMonitorRegister(0x14, 200);
+          await programmer.writeMonitorRegister(0x18, 4);
+          const settings = await programmer.readMonitorSettings();
+          assertEqual(settings.brightness, 200);
+          assertEqual(settings.cellCount, 4);
+          assertEqual(settings.fpgaVersion, 0x31);
+        });
+
+        await test('event vrx image is parsed and written to both flashes', async () => {
+          const link = new MockCh341Link('event');
+          await link.open();
+          const programmer = new Ch341Programmer(link);
+          const payload5680 = pattern(1000, 4);
+          const payloadFpga = pattern(2000, 6);
+          const image = buildEventVrxImage(payload5680, payloadFpga);
+          const parsed = parseEventVrxFirmware(image);
+          assertEqual(parsed.size5680, payload5680.length);
+          assertEqual(parsed.sizeFpga, payloadFpga.length);
+
+          await flashEventVrxOnce(programmer, image, {
+            timing: { eraseWaitMs: 0, fpgaEraseWaitMs: 0, fpgaEraseSteps: 2, chunkDelayMs: 0 },
+          });
+          assertBytes(link.chip('ev5680').data.subarray(0, payload5680.length), payload5680, '5680 flash');
+          assertBytes(link.chip('evFpga').data.subarray(0, payloadFpga.length), payloadFpga, 'fpga flash');
+        });
+
+        await test('invalid event vrx header is rejected', async () => {
+          await expectReject(() => {
+            parseEventVrxFirmware(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+          }, Ch341Error, 'bad header');
+        });
+
+        log('');
+        log('== radio firmware ==', 'head');
+
+        await test('radio container is split into STM32 + ELRS images', async () => {
+          const encoder = new TextEncoder();
+          const entries = [
+            { name: 'hdzero_radio_stm32.bin', method: 0, data: pattern(64, 3) },
+            { name: 'elrs_tx/bootloader.bin', method: 0, data: pattern(16, 4) },
+            { name: 'elrs_tx/partitions.bin', method: 0, data: pattern(8, 5) },
+            { name: 'elrs_tx/boot_app0.bin', method: 0, data: pattern(8, 6) },
+            { name: 'elrs_tx/firmware.bin', method: 0, data: pattern(128, 7) },
+            { name: 'elrs_backpack/bootloader.bin', method: 0, data: pattern(16, 8) },
+            { name: 'elrs_backpack/partitions.bin', method: 0, data: pattern(8, 9) },
+            { name: 'elrs_backpack/boot_app0.bin', method: 0, data: pattern(8, 10) },
+            { name: 'elrs_backpack/firmware.bin', method: 0, data: pattern(256, 11) },
+            { name: 'elrs_tx/ver.txt', method: 0, data: encoder.encode('4.0.0') },
+          ];
+          const images = await parseRadioFirmware(buildZip(entries));
+          assertEqual(images.stm32.length, 64, 'stm32 image');
+          assertEqual(images.elrsTx.map((f) => f.address), [0x1000, 0x8000, 0xe000, 0x10000]);
+          assertEqual(images.elrsTx[3].data.length, 128, 'elrs tx firmware');
+          assertEqual(images.elrsBackpack[0].address, 0, 'backpack boots at 0');
+          assertEqual(images.elrsBackpack[3].data.length, 256, 'backpack firmware');
+        });
+
+        await test('radio container rejects a broken archive', async () => {
+          const zip = buildZip([{ name: 'readme.txt', method: 0, data: new TextEncoder().encode('nope') }]);
+          await expectReject(() => parseRadioFirmware(zip), Error, 'missing images');
+        });
+
+        class FakeModem {
+          constructor(crcMode = true) {
+            this.crcMode = crcMode;
+            this.queue = [crcMode ? 0x43 : 0x15];
+            this.blocks = [];
+            this.eot = false;
+            this.last = null;
+          }
+          async readByte() {
+            return this.queue.length ? this.queue.shift() : null;
+          }
+          async writeBytes(bytes) {
+            if (bytes[0] === 0x04) {
+              this.eot = true;
+              this.queue.push(0x06);
+              return;
+            }
+            const blockSize = 128;
+            const block = bytes[1];
+            const check = bytes[2];
+            const data = bytes.subarray(3, 3 + blockSize);
+            const expected = this.crcMode ? (bytes[3 + blockSize] << 8) | bytes[3 + blockSize + 1] : bytes[3 + blockSize];
+            this.last = { block, inverted: check, data, expected };
+            this.blocks.push(new Uint8Array(data));
+            this.queue.push(0x06);
+          }
+        }
+
+        await test('xmodem sends every block and terminates with EOT', async () => {
+          const payload = pattern(300, 12);
+          const modem = new FakeModem(true);
+          await xmodemSend(modem, payload);
+          assertEqual(modem.blocks.length, 3, 'block count');
+          assert(modem.eot, 'EOT sent');
+          const assembled = new Uint8Array(modem.blocks.length * 128);
+          modem.blocks.forEach((block, index) => assembled.set(block, index * 128));
+          assertBytes(assembled.subarray(0, payload.length), payload, 'payload round trip');
+          assertEqual(assembled[payload.length], 0x1a, 'padding uses 0x1A');
+        });
+
+        function radioContainer() {
+          return buildZip([
+            { name: 'hdzero_radio_stm32.bin', method: 0, data: pattern(300, 20) },
+            { name: 'elrs_tx/bootloader.bin', method: 0, data: pattern(32, 21) },
+            { name: 'elrs_tx/partitions.bin', method: 0, data: pattern(16, 22) },
+            { name: 'elrs_tx/boot_app0.bin', method: 0, data: pattern(16, 23) },
+            { name: 'elrs_tx/firmware.bin', method: 0, data: pattern(64, 24) },
+            { name: 'elrs_backpack/bootloader.bin', method: 0, data: pattern(32, 25) },
+            { name: 'elrs_backpack/partitions.bin', method: 0, data: pattern(16, 26) },
+            { name: 'elrs_backpack/boot_app0.bin', method: 0, data: pattern(16, 27) },
+            { name: 'elrs_backpack/firmware.bin', method: 0, data: pattern(64, 28) },
+          ]);
+        }
+
+        await test('radio flow follows the python sequence', async () => {
+          const bus = new FakeRadioBus();
+          const restore = installFakeSerial(bus);
+          try {
+            const firmware = radioContainer();
+            const result = await flashRadio({ firmware, log: () => {} });
+            assert(result.ok, 'radio flow succeeded');
+            assertEqual(bus.esptoolFlashes.map((f) => f.chip), ['esp32', 'esp32c3'], 'esp stages');
+            assertEqual(
+              bus.esptoolFlashes[0].files.map((f) => f.address),
+              [0x1000, 0x8000, 0xe000, 0x10000],
+              'elrs tx addresses',
+            );
+            assertEqual(
+              bus.esptoolFlashes[1].files.map((f) => f.address),
+              [0x0000, 0x8000, 0xe000, 0x10000],
+              'backpack addresses',
+            );
+            assertEqual(bus.esptoolFlashes[0].baudrate, 460800, 'esptool baud');
+            const order = bus.events.join('|');
+            assert(order.indexOf('ATPGTX') < order.indexOf('bootloader:tx'), 'ATPGTX before tx bootloader');
+            assert(order.indexOf('bootloader:tx') < order.indexOf('ATPGBP'), 'tx before backpack');
+            assert(order.indexOf('ATPGBP') < order.indexOf('bootloader:backpack'), 'backpack order');
+            assert(order.indexOf('bootloader:backpack') < order.indexOf('ATPROG'), 'backpack before stm32');
+            assert(order.includes('xmodem:eot'), 'xmodem finished');
+            assert(order.includes('stm32:finish'), 'stm32 finish command sent');
+            const expected = pattern(300, 20);
+            assertBytes(bus.stm32Data.subarray(0, expected.length), expected, 'stm32 image transferred');
+          } finally {
+            restore();
+          }
+        });
+
+        await test('a failed ELRS stage still updates the STM32 (python update_error_flag)', async () => {
+          const bus = new FakeRadioBus({ failTx: true });
+          const restore = installFakeSerial(bus);
+          try {
+            const result = await flashRadio({ firmware: radioContainer(), log: () => {} });
+            assertEqual(result.stm32Ok, true, 'stm32 still flashed');
+            assertEqual(result.elrsOk, false, 'elrs reported as failed');
+            assertEqual(result.ok, false, 'overall failure reported');
+            assert(bus.stm32Data, 'stm32 image transferred');
+          } finally {
+            restore();
+          }
+        });
+
+        await test('xmodem falls back to checksum mode', async () => {
+          const payload = pattern(200, 13);
+          const modem = new FakeModem(false);
+          await xmodemSend(modem, payload);
+          assertEqual(modem.blocks.length, 2, 'block count');
+          assert(modem.eot, 'EOT sent');
+        });
+
+        log('');
+        log('== WebUSB packet layer end to end (fake CH341 device) ==', 'head');
+
+        await test('monitor detection and settings over real USB packets', async () => {
+          const fakeDevice = new FakeCh341UsbDevice('monitor');
+          const link = new WebUsbCh341Link(fakeDevice);
+          await link.open();
+          const programmer = new Ch341Programmer(link);
+          await programmer.selectFlash(1);
+          assertEqual(await programmer.readFlashId(), 0xef4018, 'monitor flash id');
+          const settings = await programmer.readMonitorSettings();
+          assertEqual(settings.brightness, 136, 'default brightness');
+          assertEqual(settings.fpgaVersion, 0x31, 'fpga version');
+          await programmer.writeMonitorRegister(0x14, 200);
+          await programmer.writeMonitorRegister(0x18, 4);
+          assertEqual(await programmer.readMonitorRegister(0x22), 200, 'brightness reached the device');
+          assertEqual(await programmer.readMonitorRegister(0x26), 4, 'cell count reached the device');
+        });
+
+        await test('monitor is detected through I2C when the flash id is unreadable', async () => {
+          const fakeDevice = new FakeCh341UsbDevice('monitor');
+          const link = new WebUsbCh341Link(fakeDevice);
+          await link.open();
+          const programmer = new Ch341Programmer(link);
+          // The real HDZero monitor dongle reads 0x000000 for the SPI flash id.
+          fakeDevice.hardware.chip('monitorFpga').jedecId = 0;
+
+          const presence = await detectMonitor(programmer);
+          assertEqual(presence.via, 'i2c', 'detection path');
+          assert(presence.present, 'monitor present');
+
+          await programmer.writeMonitorRegister(0x14, 200);
+          assertEqual(await programmer.readMonitorRegister(0x22), 200, 'write reached the device');
+        });
+
+        await test('misaligned I2C frames are rejected (regression)', async () => {
+          const fakeDevice = new FakeCh341UsbDevice('monitor');
+          await fakeDevice.open();
+          // The old buggy frame: OUT claims 2 bytes but three follow.
+          await expectReject(
+            () => fakeDevice.transferOut(2, new Uint8Array([0xaa, 0x74, 0x82, 0xca, 0x14, 0x20, 0x75, 0x00])),
+            Error,
+            'misaligned frame',
+          );
+        });
+
+        await test('VTX flashing through the USB packet layer', async () => {
+          const fakeDevice = new FakeCh341UsbDevice('vtx');
+          const link = new WebUsbCh341Link(fakeDevice);
+          await link.open();
+          const programmer = new Ch341Programmer(link);
+          assert(await connectVtx(programmer), 'VTX detected');
+          const firmware = pattern(1024, 7);
+          const result = await flashVtxOnce(programmer, {
+            firmware,
+            targetId: 0x5b,
+            signal: createCancelToken(),
+          });
+          assert(result.ok, 'CRC verification');
+          const flash = fakeDevice.hardware.chip('vtx').data;
+          assertBytes(flash.subarray(0, firmware.length), firmware, 'flash content');
+          assertEqual(flash[0x10000], 0x5b, 'target id');
+        });
+
+        log('');
+        log(`${passes} passed, ${failures} failed`);
+        document.getElementById('results').innerHTML = lines.join('\n') + '\n\n' + (failures ? 'TESTS FAILED' : 'ALL TESTS PASSED');
+        document.title = failures ? 'TESTS FAILED' : 'ALL TESTS PASSED';
+      }
+
+      run().catch((err) => {
+        document.getElementById('results').innerHTML = lines.join('\n') + `\n\nHARNESS ERROR: ${err && err.stack ? err.stack : err}\nTESTS FAILED`;
+      });
+    </script>
+  </body>
+</html>

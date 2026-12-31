@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>HDZero Programmer</title>
+    <link rel="icon" href="assets/icon32.png" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <img class="brand-logo" src="assets/hdzero-logo.png" alt="HDZero" />
+          <span class="brand-sub">Programmer</span>
+        </div>
+
+        <div class="connection">
+          <span id="connPill" class="pill pill-off" title="Device access status">Not connected</span>
+          <select id="transportSelect" class="select select-compact" title="Device access method">
+            <option value="auto">Auto detect</option>
+            <option value="webusb">WebUSB</option>
+            <option value="bridge">Local bridge</option>
+            <option value="mock">Simulated device</option>
+          </select>
+          <button id="connectBtn" class="btn">Connect</button>
+          <button id="disconnectBtn" class="btn btn-ghost" hidden>Disconnect</button>
+          <button id="helpBtn" class="btn btn-ghost btn-icon" title="Setup help">?</button>
+        </div>
+      </header>
+
+      <nav class="tabs" id="tabs">
+        <button class="tab is-active" data-tab="vtx" role="tab">VTX</button>
+        <button class="tab" data-tab="monitor" role="tab">Monitor</button>
+        <button class="tab" data-tab="eventvrx" role="tab">Event VRX</button>
+        <button class="tab" data-tab="radio" role="tab">Radio</button>
+      </nav>
+
+      <main class="content">
+        <section class="panel" data-panel="vtx">
+          <div class="panel-head">
+            <h2>Select the VTX model</h2>
+            <p class="muted" id="vtxHint">
+              Pick the model, then choose a firmware version or a local file below.
+            </p>
+          </div>
+          <div id="vtxGrid" class="vtx-grid"></div>
+        </section>
+
+        <section class="panel panel-centered" data-panel="monitor" hidden>
+          <div class="panel-head">
+            <h2>Monitor settings</h2>
+            <p class="muted" id="monitorHint">Connect a monitor to read and change its settings.</p>
+          </div>
+          <div id="monitorSliders" class="sliders"></div>
+        </section>
+
+        <section class="panel panel-center" data-panel="eventvrx" hidden>
+          <img class="event-image" src="assets/event_vrx.png" alt="Event VRX" />
+        </section>
+
+        <section class="panel panel-center" data-panel="radio" hidden>
+          <div class="radio-panel">
+            <img class="event-image" src="assets/radio.png" alt="HDZero radio" />
+            <div class="radio-status-row">
+              <span id="radioStatus" class="muted">Radio: not connected</span>
+              <button id="checkRadioBtn" class="btn btn-ghost btn-small">Check radio</button>
+            </div>
+            <div id="serialPrompt" class="serial-prompt" hidden>
+              <span id="serialPromptText"></span>
+              <button id="serialPromptBtn" class="btn btn-primary btn-small">Grant access</button>
+            </div>
+            <p class="muted radio-hint">
+              The radio is found automatically: the first flash asks once for permission (the
+              browser cannot avoid that), afterwards everything runs without extra clicks. The ELRS
+              port only exists while the radio is in its bootloader, so it is granted mid-flash.
+            </p>
+          </div>
+        </section>
+      </main>
+
+      <footer class="programmer">
+        <div class="fw-row">
+          <div class="fw-group">
+            <label class="radio">
+              <input type="radio" name="fwmode" value="online" checked />
+              <span>Online version</span>
+            </label>
+            <select id="versionSelect" class="select"></select>
+          </div>
+
+          <div class="fw-group">
+            <label class="radio">
+              <input type="radio" name="fwmode" value="local" />
+              <span>Local file</span>
+            </label>
+            <button id="pickFileBtn" class="btn btn-ghost">Choose .bin …</button>
+            <span id="fileName" class="muted truncate">no file selected</span>
+            <input id="fileInput" type="file" accept=".bin,.zip" hidden />
+          </div>
+
+          <div class="spacer"></div>
+          <button id="flashBtn" class="btn btn-primary" disabled>Flash VTX</button>
+        </div>
+
+        <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+          <div id="progressFill" class="progress-fill"></div>
+        </div>
+
+        <div class="status-row">
+          <span id="statusText" class="status-text">Ready.</span>
+          <button id="logToggle" class="btn btn-ghost btn-small">Show log</button>
+        </div>
+      </footer>
+
+      <section id="logPanel" class="log" hidden>
+        <div class="log-head">
+          <span class="log-title">Log</span>
+          <label class="check"><input type="checkbox" id="traceCheck" /> USB packet trace</label>
+          <div class="spacer"></div>
+          <button id="clearLogBtn" class="btn btn-ghost btn-small">Clear</button>
+        </div>
+        <pre id="logText" class="log-text"></pre>
+      </section>
+    </div>
+
+    <dialog id="helpDialog" class="dialog">
+      <h3>Connecting the programmer</h3>
+      <div id="helpBody">
+        <p>The page uses the CH341A bridge chip directly. Two access paths are supported and
+          detected automatically:</p>
+        <ol>
+          <li>
+            <strong>WebUSB (WinUSB driver).</strong> Works on Windows with a WinUSB driver bound to
+            the device (e.g. installed with <em>Zadig</em>), and on macOS / Linux out of the box.
+            Nothing else needs to run — click <em>Connect</em> and pick the CH341 device.
+          </li>
+          <li>
+            <strong>Local bridge (WCH driver).</strong> If the original WCH CH341 driver is installed,
+            Windows does not expose the device to WebUSB. Start the helper once:
+            <pre>python bridge/hdzero_bridge.py</pre>
+            and keep it running; the page finds it on <code>127.0.0.1:8765</code> and talks to
+            CH341DLL.DLL through it.
+          </li>
+        </ol>
+        <p class="muted">
+          Linux note: the kernel <code>ch341</code> driver may claim the device. Unbind it with
+          <code>sudo modprobe -r ch341</code> if WebUSB cannot open the interface.
+        </p>
+      </div>
+      <p id="helpError" class="help-error" hidden></p>
+      <div class="dialog-actions">
+        <button id="retryBridgeBtn" class="btn btn-ghost">Retry bridge</button>
+        <button id="helpCloseBtn" class="btn btn-primary">Close</button>
+      </div>
+    </dialog>
+
+    <script type="module" src="src/main.js"></script>
+  </body>
+</html>

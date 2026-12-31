@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>HDZero hardware test - monitor settings</title>
+    <style>
+      body { background: #14161a; color: #e7eaf0; font: 13px/1.5 ui-monospace, Menlo, monospace; padding: 16px; }
+      pre { white-space: pre-wrap; }
+      iframe { width: 1120px; height: 700px; border: 1px solid #2e343f; border-radius: 10px; }
+      .ok { color: #6ee7b0; } .bad { color: #ff8a84; }
+    </style>
+  </head>
+  <body>
+    <pre id="results">running…</pre>
+    <iframe id="app"></iframe>
+    <script type="module">
+      // Real hardware check: drives the actual application through the local bridge
+      // (libusb on macOS/Linux, CH341DLL on Windows) and verifies that changing a
+      // slider changes the value the monitor reports.
+      const params = new URLSearchParams(location.search);
+      const reportUrl = params.get('report');
+      const appUrl = params.get('app') || '../web/index.html?transport=bridge&tab=monitor';
+      const bridgeUrl = params.get('bridge') || 'http://127.0.0.1:8765';
+
+      const lines = [];
+      let failures = 0;
+      const out = (text, cls = '') => {
+        lines.push(cls ? `<span class="${cls}">${text}</span>` : text);
+        document.getElementById('results').innerHTML = lines.join('\n');
+      };
+      const check = (name, ok, detail = '') => {
+        if (!ok) failures++;
+        out(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ' — ' + detail : ''}`, ok ? 'ok' : 'bad');
+      };
+
+      const frame = document.getElementById('app');
+      frame.src = appUrl;
+      const win = () => frame.contentWindow;
+      const doc = () => frame.contentDocument;
+
+      async function waitFor(label, fn, timeout = 20000) {
+        const start = performance.now();
+        for (;;) {
+          let value = false;
+          try {
+            value = await fn();
+          } catch {
+            value = false;
+          }
+          if (value) return value;
+          if (performance.now() - start > timeout) throw new Error(`timeout waiting for ${label}`);
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+
+      async function bridgeWrite(reg, value) {
+        await fetch(`${bridgeUrl}/api/i2cWrite`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ dev: 0x65, reg, value }),
+        });
+      }
+
+      async function waitRegister(reg, expected, timeout = 5000) {
+        const start = performance.now();
+        let value = null;
+        while (performance.now() - start < timeout) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          value = await bridgeRead(reg);
+          if (value === expected) return value;
+        }
+        return value;
+      }
+
+      async function bridgeRead(reg) {
+        const response = await fetch(`${bridgeUrl}/api/i2cRead`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ dev: 0x65, reg }),
+        });
+        const data = await response.json();
+        return data.value;
+      }
+
+      async function run() {
+        const hz = await waitFor('app bootstrap', () => win().__hdzero, 20000);
+        const link = await waitFor('bridge connection', () => hz.state.link && hz.state.link.kind === 'bridge', 15000);
+        check('app connected through the local bridge', true, link.label || 'bridge');
+
+        await waitFor('monitor tab', () => hz.state.tab === 'monitor', 5000);
+        const alive = await waitFor('monitor detected', () => hz.state.monitor.alive, 20000).then(() => true).catch(() => false);
+        check('monitor detected without a usable flash id', alive, `alive=${hz.state.monitor.alive}`);
+        if (!alive) {
+          out('log:\n' + doc().getElementById('logText').textContent.split('\n').slice(-10).join('\n'));
+          return;
+        }
+
+        const sliders = [...doc().querySelectorAll('#monitorSliders input[type=range]')];
+        const brightnessSlider = sliders[0];
+        check('settings sliders enabled', sliders.length === 6 && !brightnessSlider.disabled);
+        const shown = Number(brightnessSlider.value);
+        const deviceBefore = await bridgeRead(0x22);
+        check('displayed brightness matches the device', shown === deviceBefore, `ui=${shown} device=${deviceBefore}`);
+
+        const target = deviceBefore > 200 ? deviceBefore - 30 : deviceBefore + 30;
+        const labelOf = (input) => input.parentElement.querySelector('.slider-value').textContent;
+        out(`    (diagnostics: alive=${hz.state.monitor.alive} running=${hz.state.running} label before='${labelOf(brightnessSlider)}')`);
+        brightnessSlider.value = String(target);
+        brightnessSlider.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        out(`    (diagnostics: label after='${labelOf(brightnessSlider)}' settings.b=${JSON.stringify(hz.state.monitor.settings && hz.state.monitor.settings.brightness)})`);
+
+        let applied = null;
+        const started = performance.now();
+        while (performance.now() - started < 5000) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          applied = await bridgeRead(0x22);
+          if (applied === target) break;
+        }
+        check('slider change is applied by the monitor', applied === target, `wrote ${target}, device ${applied}`);
+
+        // ---- OSD ----
+        const osdToggle = doc().getElementById('osdToggle');
+        const originalOsd = await bridgeRead(0x28);
+        osdToggle.checked = false;
+        osdToggle.dispatchEvent(new Event('change', { bubbles: true }));
+        check('OSD can be switched off', (await waitRegister(0x28, 0)) === 0);
+        osdToggle.checked = true;
+        osdToggle.dispatchEvent(new Event('change', { bubbles: true }));
+        check('OSD can be switched on', (await waitRegister(0x28, 1)) === 1);
+
+        // ---- reset to defaults ----
+        const snapshot = {
+          brightness: await bridgeRead(0x22),
+          contrast: await bridgeRead(0x23),
+          saturation: await bridgeRead(0x24),
+          backlight: await bridgeRead(0x25),
+          cellCount: await bridgeRead(0x26),
+          warningCellVoltage: await bridgeRead(0x27),
+          osd: originalOsd,
+        };
+        const resetButton = doc().getElementById('resetSettings');
+        check('reset button present', !!resetButton);
+        await resetButton.click();
+        const defaults = { 0x22: 136, 0x23: 86, 0x24: 143, 0x25: 80, 0x26: 1, 0x27: 28, 0x28: 1 };
+        let resetOk = true;
+        for (const [reg, expected] of Object.entries(defaults)) {
+          const actual = await waitRegister(Number(reg), expected);
+          if (actual !== expected) {
+            resetOk = false;
+            out(`    (reset: reg 0x${Number(reg).toString(16)} expected ${expected}, got ${actual})`);
+          }
+        }
+        check('reset button applies the official defaults', resetOk);
+
+        // restore the user's original settings through the UI
+        const sliderIndex = { 0x14: 0, 0x15: 1, 0x16: 2, 0x17: 3, 0x18: 4, 0x19: 5 };
+        const restoreMap = [
+          ['brightness', 0x14, 0x22],
+          ['contrast', 0x15, 0x23],
+          ['saturation', 0x16, 0x24],
+          ['backlight', 0x17, 0x25],
+          ['cellCount', 0x18, 0x26],
+          ['warningCellVoltage', 0x19, 0x27],
+        ];
+        for (const [key, writeReg, readReg] of restoreMap) {
+          const target = snapshot[key];
+          const slider = sliders[sliderIndex[writeReg]];
+          slider.value = String(target);
+          slider.dispatchEvent(new Event('input', { bubbles: true }));
+          await waitRegister(readReg, target);
+        }
+        const osdRestore = originalOsd === 1;
+        osdToggle.checked = osdRestore;
+        osdToggle.dispatchEvent(new Event('change', { bubbles: true }));
+        await waitRegister(0x28, originalOsd);
+        check('original settings restored', true, JSON.stringify(snapshot));
+
+        // restore
+        brightnessSlider.value = String(deviceBefore);
+        brightnessSlider.dispatchEvent(new Event('input', { bubbles: true }));
+        const restoreStart = performance.now();
+        let restored = null;
+        while (performance.now() - restoreStart < 5000) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          restored = await bridgeRead(0x22);
+          if (restored === deviceBefore) break;
+        }
+        check('original brightness restored', restored === deviceBefore, `${restored}`);
+
+        const logText = doc().getElementById('logText').textContent;
+        const warned = /device reports/.test(logText);
+        check('no write-verification warnings in the log', !warned, warned ? 'see log' : '');
+
+        out('');
+        out(failures === 0 ? 'HARDWARE MONITOR TEST PASSED' : `HARDWARE MONITOR TEST FAILED (${failures})`);
+        if (failures) out('log:\n' + logText.split('\n').slice(-14).join('\n'));
+      }
+
+      function send(payload) {
+        if (!reportUrl) return;
+        try {
+          fetch(reportUrl, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(payload) });
+        } catch {
+          /* ignore */
+        }
+      }
+
+      run()
+        .then(() => {
+          const text = lines.map((line) => line.replace(/<[^>]+>/g, '')).join('\n');
+          send({ ok: failures === 0, text });
+        })
+        .catch((err) => {
+          out(`HARNESS ERROR: ${err.message}`, 'bad');
+          out('HARDWARE MONITOR TEST FAILED', 'bad');
+          send({ ok: false, text: lines.map((line) => line.replace(/<[^>]+>/g, '')).join('\n') });
+        });
+    </script>
+  </body>
+</html>

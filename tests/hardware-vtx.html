@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>HDZero hardware test - VTX flashing</title>
+    <style>
+      body { background:#fafafa; color:#111; font:13px/1.5 ui-monospace, Menlo, monospace; padding:16px; }
+      pre { white-space: pre-wrap; }
+      iframe { width: 1100px; height: 640px; border: 1px solid #e7e7e4; border-radius: 8px; background:#fff; }
+      .ok { color:#1c8f4d; } .bad { color:#d5372a; }
+    </style>
+  </head>
+  <body>
+    <pre id="results">running…</pre>
+    <iframe id="app"></iframe>
+    <script type="module">
+      // Real hardware check: drives the application (through the local bridge) to flash the
+      // VTX with a firmware file and then reads the chip back over the bridge.
+      const params = new URLSearchParams(location.search);
+      const reportUrl = params.get('report');
+      const appUrl = params.get('app') || '../web/index.html?transport=bridge&tab=vtx';
+      const bridgeUrl = params.get('bridge') || 'http://127.0.0.1:8765';
+      const targetName = params.get('target') || 'hdzero_race_v1';
+      const targetId = Number.parseInt(params.get('id') || '56', 16);
+
+      const lines = [];
+      const out = (t, cls = '') => {
+        lines.push(cls ? `<span class="${cls}">${t}</span>` : t);
+        document.getElementById('results').innerHTML = lines.join('\n');
+      };
+      let failures = 0;
+      const check = (name, ok, detail = '') => {
+        if (!ok) failures++;
+        out(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ' — ' + detail : ''}`, ok ? 'ok' : 'bad');
+      };
+
+      const frame = document.getElementById('app');
+      frame.src = appUrl;
+      const win = () => frame.contentWindow;
+      const doc = () => frame.contentDocument;
+
+      async function waitFor(label, fn, timeout = 30000) {
+        const start = performance.now();
+        for (;;) {
+          let v = false;
+          try { v = await fn(); } catch { v = false; }
+          if (v) return v;
+          if (performance.now() - start > timeout) throw new Error(`timeout waiting for ${label}`);
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+
+      async function bridgePost(path, body) {
+        const res = await fetch(`${bridgeUrl}${path}`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        });
+        return res.json();
+      }
+      async function readFlash(address, length) {
+        const cmd = new Uint8Array(4 + length).fill(0xff);
+        cmd[0] = 0x03; cmd[1] = (address >> 16) & 0xff; cmd[2] = (address >> 8) & 0xff; cmd[3] = address & 0xff;
+        const b64 = btoa(String.fromCharCode(...cmd));
+        const r = await bridgePost('/api/spiTransfer', { cs: 0, data: b64 });
+        const raw = Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0));
+        return raw.subarray(4);
+      }
+
+      async function run() {
+        const hz = await waitFor('app bootstrap', () => win().__hdzero, 30000);
+        await waitFor('bridge link', () => hz.state.link && hz.state.link.kind === 'bridge', 20000);
+        check('app connected through the local bridge', true);
+        await waitFor('vtx tab', () => hz.state.tab === 'vtx');
+
+        const firmwareUrl = params.get('firmware') || 'http://127.0.0.1:8801/firmware';
+        const firmware = new Uint8Array(await (await fetch(firmwareUrl)).arrayBuffer());
+        check('firmware downloaded by the test page', firmware.length > 0, `${firmware.length} bytes`);
+
+        const input = doc().getElementById('fileInput');
+        const dt = new DataTransfer();
+        dt.items.add(new File([firmware], 'HDZERO_TX.bin', { type: 'application/octet-stream' }));
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        await waitFor('firmware registered', () => hz.state.localFile && hz.state.localFile.bytes.length === firmware.length, 15000);
+
+        const card = await waitFor(
+          `VTX model "${targetName}"`,
+          () => doc().querySelector(`.vtx-card[data-name="${targetName}"]`),
+          20000,
+        );
+        check(`VTX model "${targetName}" present`, !!card);
+        card.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await waitFor('target selected', () => hz.state.selectedTarget === targetName, 10000);
+
+        const flashButton = doc().getElementById('flashBtn');
+        check('flash button enabled', !flashButton.disabled);
+        flashButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        try {
+          await waitFor('flashing started', () => hz.state.running, 15000);
+        } catch (err) {
+          out(`    (status: ${doc().getElementById('statusText').textContent})`, 'bad');
+          out('    (log:\n' + doc().getElementById('logText').textContent.split('\n').slice(-12).join('\n') + ')', 'bad');
+          throw err;
+        }
+
+        try {
+          await waitFor('flash finished', () => {
+            const s = doc().getElementById('statusText').textContent;
+            return /Firmware updated|verification failed|failed/i.test(s);
+          }, 180000);
+        } catch (err) {
+          out(`    (status: ${doc().getElementById('statusText').textContent})`, 'bad');
+          out('    (log:\n' + doc().getElementById('logText').textContent.split('\n').slice(-14).join('\n') + ')', 'bad');
+          throw err;
+        }
+        const status = doc().getElementById('statusText').textContent;
+        check('app reports success', /Firmware updated/.test(status), status);
+        const log = doc().getElementById('logText').textContent;
+        check('CRC verification passed', /CRC ok/.test(log), /CRC ok/.test(log) ? '' : log.slice(-200));
+
+        // stop the "connect another VTX" loop
+        flashButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await waitFor('run cancelled', () => !hz.state.running, 20000);
+
+        // independent read-back over the bridge
+        const idByte = (await readFlash(0x10000, 1))[0];
+        check('target id written at 0x10000', idByte === targetId, `0x${idByte.toString(16)}`);
+
+        let sum = 0;
+        const pages = Math.ceil(firmware.length / 256);
+        for (let page = 0; page < pages; page++) {
+          const back = await readFlash(page * 256, 256);
+          for (let i = 0; i < 256; i++) {
+            const expected = page * 256 + i < firmware.length ? firmware[page * 256 + i] : 0xff;
+            if (back[i] !== expected) {
+              check('flash content matches the firmware', false, `mismatch at 0x${(page * 256 + i).toString(16)}`);
+              return;
+            }
+          }
+          sum += 256;
+        }
+        check('flash content matches the firmware', sum === pages * 256, `${sum} bytes compared`);
+
+        out('');
+        out(failures === 0 ? 'HARDWARE VTX TEST PASSED' : `HARDWARE VTX TEST FAILED (${failures})`);
+      }
+
+      function send(payload) {
+        if (!reportUrl) return;
+        try { fetch(reportUrl, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(payload) }); } catch {}
+      }
+      run()
+        .then(() => send({ ok: failures === 0, text: lines.map((l) => l.replace(/<[^>]+>/g, '')).join('\n') }))
+        .catch((err) => {
+          out(`HARNESS ERROR: ${err.message}`, 'bad');
+          out('HARDWARE VTX TEST FAILED', 'bad');
+          send({ ok: false, text: lines.map((l) => l.replace(/<[^>]+>/g, '')).join('\n') });
+        });
+    </script>
+  </body>
+</html>
