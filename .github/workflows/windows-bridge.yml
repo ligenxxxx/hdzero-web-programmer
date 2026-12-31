@@ -1,0 +1,47 @@
+name: windows-bridge
+
+# Builds HDZeroBridge.exe (bridge + single-file page in one executable) on Windows.
+# Push a tag like v1.0.0 to attach it to the release, or run it manually.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Verify the single-file build is current
+        run: python tools/build_single_file.py --check
+
+      - name: Build HDZeroBridge.exe
+        run: >
+          pyinstaller --noconfirm --clean --onefile --name HDZeroBridge
+          --add-data "HDZeroProgrammer.html;."
+          bridge/hdzero_bridge.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HDZeroBridge-exe
+          path: dist/HDZeroBridge.exe
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/HDZeroBridge.exe

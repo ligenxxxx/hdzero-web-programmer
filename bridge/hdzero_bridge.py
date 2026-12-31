@@ -52,6 +52,25 @@ FLASH_CMD_BLOCK_ERASE = 0xD8
 FLASH_CMD_CHIP_ERASE = 0xC7
 
 
+APP_PAGE_NAME = "HDZeroProgrammer.html"
+
+
+def find_app_page() -> Path | None:
+    """Locate HDZeroProgrammer.html: next to the script/exe, one level up, or bundled."""
+    roots = []
+    if getattr(sys, "_MEIPASS", None):  # PyInstaller onefile
+        roots.append(Path(sys._MEIPASS))
+    if getattr(sys, "frozen", False):
+        roots.append(Path(sys.executable).resolve().parent)
+    roots.append(Path(__file__).resolve().parent)
+    roots.append(Path(__file__).resolve().parent.parent)
+    for root in roots:
+        page = root / APP_PAGE_NAME
+        if page.is_file():
+            return page
+    return None
+
+
 class BridgeError(Exception):
     def __init__(self, message: str, code: str = "BRIDGE_ERROR", disconnected: bool = False):
         super().__init__(message)
@@ -675,10 +694,34 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _app_page(self) -> None:
+        page = getattr(self.server, "app_page", None)
+        if page is None:
+            self._json(
+                {"ok": False, "error": "HDZeroProgrammer.html not found next to the bridge", "code": "NO_APP"},
+                status=404,
+            )
+            return
+        body = page.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:  # noqa: N802
-        if self.path.split("?")[0] == "/api/ping":
+        path_only = self.path.split("?")[0]
+        if path_only in ("/", "/index.html", "/" + APP_PAGE_NAME):
+            self._app_page()
+        elif path_only == "/favicon.ico":
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif path_only == "/api/ping":
             self._json(self.bridge.status())
-        elif self.path.split("?")[0] == "/api/status":
+        elif path_only == "/api/status":
             self._json(self.bridge.status())
         else:
             self._json({"ok": False, "error": "not found", "code": "NOT_FOUND"}, status=404)
@@ -707,6 +750,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="device backend (default: dll on Windows, libusb elsewhere)")
     parser.add_argument("--libusb", default=None, help="explicit path to the libusb shared library")
     parser.add_argument("--verbose", action="store_true", help="log HTTP requests")
+    parser.add_argument("--open", action="store_true",
+                        help="also serve HDZeroProgrammer.html and open it in the browser")
+    parser.add_argument("--no-app", action="store_true", help="do not serve the web page at /")
     args = parser.parse_args(argv)
 
     backend = None
@@ -742,12 +788,24 @@ def main(argv: list[str] | None = None) -> int:
 
     bridge = Bridge(backend)
     Handler.bridge = bridge
+    page = None if args.no_app else find_app_page()
+    if page:
+        print(f"  serving {page.name} at /")
+    elif args.open:
+        print(f"! {APP_PAGE_NAME} not found - put it next to the bridge executable.")
+
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
     server.verbose = args.verbose  # type: ignore[attr-defined]
+    server.app_page = page  # type: ignore[attr-defined]
 
-    print(f"HDZero bridge {VERSION} listening on http://{args.host}:{args.port}")
+    url = f"http://{args.host}:{args.port}/"
+    print(f"HDZero bridge {VERSION} listening on {url}")
     print("Keep this window open while the web page is connected.")
+    if args.open and page:
+        import webbrowser
+
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

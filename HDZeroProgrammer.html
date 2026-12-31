@@ -974,10 +974,13 @@ input[type='range']:disabled::-webkit-slider-thumb {
           </li>
           <li>
             <strong>Local bridge (WCH driver).</strong> If the original WCH CH341 driver is installed,
-            Windows does not expose the device to WebUSB. Start the helper once:
-            <pre>python bridge/hdzero_bridge.py</pre>
-            and keep it running; the page finds it on <code>127.0.0.1:8765</code> and talks to
-            CH341DLL.DLL through it.
+            Windows does not expose the device to WebUSB. Start the helper once — the easiest way
+            is <code>HDZeroBridge.exe</code> (from the releases page) or
+            <code>bridge\start_bridge.bat</code>: it opens this page by itself and the device is
+            already connected. For manual use:
+            <pre>python bridge/hdzero_bridge.py --open</pre>
+            The page then lives on <code>http://127.0.0.1:8765/</code> and talks to CH341DLL.DLL
+            through the same server.
           </li>
         </ol>
         <p class="muted">
@@ -2125,17 +2128,31 @@ const TRANSPORT = {
  * Passive detection - never prompts the user.
  * @returns {Promise<{webusbSupported:boolean, granted: USBDevice[], bridge: object|null, bridgeError: string|null, bridgeUrl: string}>}
  */
-async function detectAccess({ bridgeUrl = DEFAULT_BRIDGE_URL, timeoutMs = 1200 } = {}) {
+async function detectAccess({ bridgeUrl, bridgeUrls, timeoutMs = 1200 } = {}) {
   const webusbSupported = WebUsbCh341Link.supported;
   const granted = webusbSupported ? await WebUsbCh341Link.grantedDevices() : [];
+
+  // Try an explicit URL first, then whatever page origin we are served from (the bridge also
+  // serves the page, on its own port), then the default port.
+  const candidates = [];
+  for (const url of bridgeUrls || []) if (url) candidates.push(url);
+  if (bridgeUrl) candidates.push(bridgeUrl);
+  if (typeof location !== 'undefined' && /^https?:$/.test(location.protocol)) candidates.push(location.origin);
+  candidates.push(DEFAULT_BRIDGE_URL);
+
   let bridge = null;
   let bridgeError = null;
-  try {
-    bridge = await BridgeCh341Link.ping(bridgeUrl, timeoutMs);
-  } catch (err) {
-    bridgeError = err.message;
+  let usedUrl = bridgeUrl || DEFAULT_BRIDGE_URL;
+  for (const url of [...new Set(candidates)]) {
+    try {
+      bridge = await BridgeCh341Link.ping(url, timeoutMs);
+      usedUrl = url;
+      break;
+    } catch (err) {
+      bridgeError = err.message;
+    }
   }
-  return { webusbSupported, granted, bridge, bridgeError, bridgeUrl };
+  return { webusbSupported, granted, bridge, bridgeError, bridgeUrl: usedUrl };
 }
 
 /** Pick the preferred transport for a passive detection result. */
@@ -4291,6 +4308,12 @@ class Ui {
 
 const bus = new SerialQueue();
 const BRIDGE_URL = new URLSearchParams(location.search).get('bridge') || undefined;
+// When the bridge serves the page itself the API lives on the same origin (and port).
+const BRIDGE_CANDIDATES = BRIDGE_URL
+  ? [BRIDGE_URL]
+  : /^https?:$/.test(location.protocol)
+    ? [location.origin]
+    : [];
 
 const state = {
   transport: new URLSearchParams(location.search).get('transport') || TRANSPORT.AUTO,
@@ -4429,7 +4452,7 @@ async function passiveDetect() {
     return;
   }
   ui.setConnection({ state: 'off', label: 'Looking for devices …' });
-  const detection = await detectAccess({ bridgeUrl: BRIDGE_URL });
+  const detection = await detectAccess({ bridgeUrls: BRIDGE_CANDIDATES, bridgeUrl: BRIDGE_URL });
   if (detection.granted.length > 0 || detection.bridge) {
     try {
       const { link, via, notice } = await connectDevice(TRANSPORT.AUTO, { detection, allowPrompt: false });
@@ -4463,7 +4486,7 @@ async function connectFlow({ allowPrompt = true } = {}) {
   if (state.running) return;
   ui.setConnection({ state: 'busy', label: 'Connecting …' });
   try {
-    const detection = await detectAccess({ bridgeUrl: BRIDGE_URL });
+    const detection = await detectAccess({ bridgeUrls: BRIDGE_CANDIDATES, bridgeUrl: BRIDGE_URL });
     const { link, via, notice } = await connectDevice(state.transport, { detection, allowPrompt });
     await attachLink(link, via, notice);
   } catch (err) {

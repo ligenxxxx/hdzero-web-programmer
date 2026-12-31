@@ -20,7 +20,7 @@ dependencies. Everything (CSS, JavaScript, images and the ESP flashing library) 
 
 | Your setup | What to do |
 | --- | --- |
-| Windows with the WCH CH341 driver | start `python bridge/hdzero_bridge.py`, keep the window open, then open the HTML — the page finds the bridge automatically |
+| Windows with the WCH CH341 driver | run `HDZeroBridge.exe` (or `bridge\start_bridge.bat`): it opens the page itself and the device is already connected |
 | Windows with WinUSB (Zadig), macOS, Linux | open the HTML, click **Connect** and pick the CH341 device |
 | No hardware, just looking around | append `?transport=mock` (`HDZeroProgrammer.html?transport=mock`) |
 
@@ -79,14 +79,24 @@ device` if you want to be explicit.
 
 ### Windows with the WCH driver — run the bridge
 
+The bridge is also a tiny web server: start it with `--open` and it serves the single-file
+page **on its own port** and opens it in the default browser. Same origin, so there is no
+CORS or private-network prompt, and the page connects immediately.
+
+Two ways to get there:
+
 ```bat
-python bridge\hdzero_bridge.py
+HDZeroBridge.exe                 :: standalone, no Python needed (releases page)
+bridge\start_bridge.bat          :: double click when Python 3 is installed
+python bridge\hdzero_bridge.py --open
 ```
 
-The helper listens on `http://127.0.0.1:8765`, prints the backend it picked and needs no
-third-party Python packages. Keep the window open while flashing. It answers Chrome's
-private-network preflight, so even a page served from GitHub Pages can reach it — a locally
-served page is just the more predictable setup.
+`HDZeroBridge.exe` is built by `bridge/build_exe.bat` (PyInstaller) or automatically by the
+`.github/workflows/windows-bridge.yml` workflow, which attaches it to every `v*` tag. It looks
+for `CH341DLL` / `CH341DLLA64.DLL` in the usual WCH install locations; pass `--dll <path>` if
+yours lives elsewhere. The helper needs no third-party Python packages, prints the backend it
+picked, and should stay open while flashing. It answers Chrome's private-network preflight, so
+even a page served from GitHub Pages can reach the API on `127.0.0.1:8765`.
 
 ### Windows with WinUSB — use WebUSB
 
@@ -143,7 +153,10 @@ start.bat / start.sh     optional local server so WebUSB is available over http
 web/                     application sources: index.html, styles.css, src/*.js, assets/
 web/src/transport/       CH341 links: WebUSB, local bridge, simulated device
 web/vendor/              vendored esptool-js bundle (Apache-2.0) + licence
-bridge/hdzero_bridge.py  CH341 helper (CH341DLL on Windows, libusb elsewhere, mock mode)
+bridge/hdzero_bridge.py  CH341 helper: serves the page and exposes the API on one port
+bridge/start_bridge.bat  Windows launcher (needs Python 3), opens the page
+bridge/build_exe.bat     builds the standalone HDZeroBridge.exe with PyInstaller
+.github/workflows/       builds that exe on Windows and attaches it to v* releases
 tools/build_single_file.py  builds HDZeroProgrammer.html from web/
 tests/                   browser, bridge, heartbeat and real-hardware test suites
 docs/                    screenshots

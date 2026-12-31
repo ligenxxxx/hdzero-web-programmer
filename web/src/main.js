@@ -25,6 +25,12 @@ import {
 
 const bus = new SerialQueue();
 const BRIDGE_URL = new URLSearchParams(location.search).get('bridge') || undefined;
+// When the bridge serves the page itself the API lives on the same origin (and port).
+const BRIDGE_CANDIDATES = BRIDGE_URL
+  ? [BRIDGE_URL]
+  : /^https?:$/.test(location.protocol)
+    ? [location.origin]
+    : [];
 
 const state = {
   transport: new URLSearchParams(location.search).get('transport') || TRANSPORT.AUTO,
@@ -163,7 +169,7 @@ async function passiveDetect() {
     return;
   }
   ui.setConnection({ state: 'off', label: 'Looking for devices …' });
-  const detection = await detectAccess({ bridgeUrl: BRIDGE_URL });
+  const detection = await detectAccess({ bridgeUrls: BRIDGE_CANDIDATES, bridgeUrl: BRIDGE_URL });
   if (detection.granted.length > 0 || detection.bridge) {
     try {
       const { link, via, notice } = await connectDevice(TRANSPORT.AUTO, { detection, allowPrompt: false });
@@ -197,7 +203,7 @@ async function connectFlow({ allowPrompt = true } = {}) {
   if (state.running) return;
   ui.setConnection({ state: 'busy', label: 'Connecting …' });
   try {
-    const detection = await detectAccess({ bridgeUrl: BRIDGE_URL });
+    const detection = await detectAccess({ bridgeUrls: BRIDGE_CANDIDATES, bridgeUrl: BRIDGE_URL });
     const { link, via, notice } = await connectDevice(state.transport, { detection, allowPrompt });
     await attachLink(link, via, notice);
   } catch (err) {

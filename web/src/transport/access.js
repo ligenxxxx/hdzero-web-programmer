@@ -26,17 +26,31 @@ export const TRANSPORT = {
  * Passive detection - never prompts the user.
  * @returns {Promise<{webusbSupported:boolean, granted: USBDevice[], bridge: object|null, bridgeError: string|null, bridgeUrl: string}>}
  */
-export async function detectAccess({ bridgeUrl = DEFAULT_BRIDGE_URL, timeoutMs = 1200 } = {}) {
+export async function detectAccess({ bridgeUrl, bridgeUrls, timeoutMs = 1200 } = {}) {
   const webusbSupported = WebUsbCh341Link.supported;
   const granted = webusbSupported ? await WebUsbCh341Link.grantedDevices() : [];
+
+  // Try an explicit URL first, then whatever page origin we are served from (the bridge also
+  // serves the page, on its own port), then the default port.
+  const candidates = [];
+  for (const url of bridgeUrls || []) if (url) candidates.push(url);
+  if (bridgeUrl) candidates.push(bridgeUrl);
+  if (typeof location !== 'undefined' && /^https?:$/.test(location.protocol)) candidates.push(location.origin);
+  candidates.push(DEFAULT_BRIDGE_URL);
+
   let bridge = null;
   let bridgeError = null;
-  try {
-    bridge = await BridgeCh341Link.ping(bridgeUrl, timeoutMs);
-  } catch (err) {
-    bridgeError = err.message;
+  let usedUrl = bridgeUrl || DEFAULT_BRIDGE_URL;
+  for (const url of [...new Set(candidates)]) {
+    try {
+      bridge = await BridgeCh341Link.ping(url, timeoutMs);
+      usedUrl = url;
+      break;
+    } catch (err) {
+      bridgeError = err.message;
+    }
   }
-  return { webusbSupported, granted, bridge, bridgeError, bridgeUrl };
+  return { webusbSupported, granted, bridge, bridgeError, bridgeUrl: usedUrl };
 }
 
 /** Pick the preferred transport for a passive detection result. */
