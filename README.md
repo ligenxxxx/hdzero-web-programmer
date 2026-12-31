@@ -36,6 +36,34 @@ start.bat            :: Windows: serve web/ on 127.0.0.1:8080 and open the brows
 ./start.sh           # macOS / Linux
 ```
 
+## Hosting it, and what "offline" means
+
+Three ways to get the app to other people:
+
+| Where | Good for | Works offline? |
+| --- | --- | --- |
+| `HDZeroProgrammer.html` in the repo (or attached to a GitHub **Release**) | one download, double click | **yes** — no server, no network needed for flashing |
+| **GitHub Pages** (Settings → Pages → *Deploy from a branch*, branch `main`, folder `/ (root)`) | open in a browser without downloading anything | no, it is a normal web page |
+| `start.bat` / `start.sh` locally | development, and keeping WebUSB on `http://127.0.0.1` | yes |
+
+GitHub Pages works out of the box: the root `index.html` redirects to `web/index.html`, so
+`https://<user>.github.io/<repo>/` opens the application. Pages serves over **https**, which
+is a secure context — WebUSB and Web Serial are available there. Only the local bridge is
+slightly more restricted from a public page (Chrome asks for local-network access), which is
+why a locally served page is the smoother setup for the WCH driver.
+
+What the app needs from the network, and what happens without it:
+
+* the release lists from `api.github.com` (online firmware dropdown) — without it the status
+  bar says so and the VTX table falls back to a built-in copy of the id table, so **local
+  file flashing still works**;
+* the VTX sprite sheet from `raw.githubusercontent.com` — without it the cards fall back to
+  plain text labels.
+
+Everything else (USB transfers, the local bridge on `127.0.0.1`, zipping/unzipping, flashing)
+runs entirely on the machine. A single-file build copied to a USB stick therefore flashes
+VTX / Monitor / Event VRX / Radio completely offline.
+
 ## Device access: WebUSB vs local bridge
 
 | Situation | Access path | What runs |
